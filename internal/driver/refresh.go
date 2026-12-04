@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"time"
 
 	"litepan/internal/domain"
 )
@@ -41,7 +42,12 @@ type AuthRefresher interface {
 	RefreshAuth(ctx context.Context, caller RefreshCaller) (RefreshOutcome, error)
 }
 
-// ClassifyOAuthRefreshError 判断 OAuth 代理 refresh 失败是否不可恢复。
+// AccessTokenExpiryReader 从凭据读取到期时间，供调度使用。
+type AccessTokenExpiryReader interface {
+	AccessTokenExpiry(token string) time.Time
+}
+
+// ClassifyOAuthRefreshError 区分可重试和需重新授权的错误。
 func ClassifyOAuthRefreshError(err error) RefreshOutcome {
 	var refreshErr *AuthRefreshError
 	if errors.As(err, &refreshErr) {

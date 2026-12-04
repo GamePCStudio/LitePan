@@ -199,8 +199,10 @@ func (s *Service) writeMatchedOpts(ctx context.Context, client *tmdb.Client, g w
 	if withTVExtras {
 		epTMDB = info.EpisodeCount
 	}
+	var seasons *tvSeasonData
 	if withTVExtras && mediaType == MediaTypeTV && g.flatFile == "" && strings.TrimSpace(info.TMDBID) != "" {
-		if n, cerr := tmdbEpisodeCountForLocalSeasons(ctx, client, g, info.TMDBID); cerr == nil && n > 0 {
+		seasons = &tvSeasonData{client: client, tmdbID: info.TMDBID}
+		if n, cerr := tmdbEpisodeCountForLocalSeasons(ctx, seasons, g); cerr == nil && n > 0 {
 			epTMDB = n
 		}
 	}
@@ -212,7 +214,6 @@ func (s *Service) writeMatchedOpts(ctx context.Context, client *tmdb.Client, g w
 	}); err != nil {
 		return 0, err
 	}
-	needTVExtras := withTVExtras && mediaType == MediaTypeTV && g.flatFile == "" && strings.TrimSpace(info.TMDBID) != ""
 	nfo, poster := workMetaPaths(g, mediaType)
 	actors := buildNFOActors(client, info.Actors)
 	actorSkipped := false
@@ -235,7 +236,7 @@ func (s *Service) writeMatchedOpts(ctx context.Context, client *tmdb.Client, g w
 		}
 	}
 	if (overwrite || !fileExists(poster)) && strings.TrimSpace(info.PosterPath) != "" {
-		data, err := client.DownloadImage(ctx, info.PosterPath, "w500")
+		data, err := client.DownloadImage(ctx, info.PosterPath, "original")
 		if err != nil {
 			return 0, err
 		}
@@ -244,17 +245,17 @@ func (s *Service) writeMatchedOpts(ctx context.Context, client *tmdb.Client, g w
 		}
 	}
 	if cfg.Fanart && (overwrite || !workHasFanart(g)) && strings.TrimSpace(info.BackdropPath) != "" {
-		if _, err := s.writeOptionalArtwork(ctx, client, info.BackdropPath, workFanartPath(g), "详情页背景图"); err != nil {
+		if _, err := s.writeOptionalArtwork(ctx, client, info.BackdropPath, "original", workFanartPath(g), "详情页背景图"); err != nil {
 			return 0, err
 		}
 	}
 	if cfg.ClearLogo && (overwrite || !workHasClearLogo(g)) && strings.TrimSpace(info.LogoPath) != "" {
-		if _, err := s.writeOptionalArtwork(ctx, client, info.LogoPath, workClearLogoPath(g), "影片 Logo"); err != nil {
+		if _, err := s.writeOptionalArtwork(ctx, client, info.LogoPath, "original", workClearLogoPath(g), "影片 Logo"); err != nil {
 			return 0, err
 		}
 	}
-	if withTVExtras && needTVExtras {
-		if err := s.writeTVExtras(ctx, client, g, info, overwrite); err != nil {
+	if seasons != nil {
+		if err := s.writeTVExtras(ctx, seasons, g, info.Title, overwrite); err != nil {
 			return epTMDB, fmt.Errorf("补写季/集元数据失败：%w", err)
 		}
 	}
@@ -265,7 +266,7 @@ func (s *Service) writeMatchedOpts(ctx context.Context, client *tmdb.Client, g w
 		} else {
 			clearPendingMarker(g)
 		}
-	} else if withTVExtras || !needTVExtras {
+	} else {
 		finalizeAfterScrape(g, mediaType, epTMDB, info.Doubt)
 	}
 	// 记录本次 TMDB 是否根本没有可选资源，避免下一轮再次为同一部作品发请求。
@@ -394,18 +395,18 @@ func decodeTMDBActors(raw any, limit int) []tmdbActor {
 func buildNFOActors(client *tmdb.Client, actors []tmdbActor) []nfoActor {
 	out := make([]nfoActor, 0, len(actors))
 	for _, actor := range actors {
-		out = append(out, nfoActor{Name: actor.Name, Role: actor.Role, Order: actor.Order, Thumb: client.ImageURL(actor.ProfilePath, "w185")})
+		out = append(out, nfoActor{Name: actor.Name, Role: actor.Role, Order: actor.Order, Thumb: client.ImageURL(actor.ProfilePath, "h632")})
 	}
 	return out
 }
 
 // tmdbEpisodeCountForLocalSeasons 按 finale 截断正片季，避免跨季绝对集号被误当总集数。
-func tmdbEpisodeCountForLocalSeasons(ctx context.Context, client *tmdb.Client, g workGroup, tmdbID string) (int, error) {
+func tmdbEpisodeCountForLocalSeasons(ctx context.Context, data *tvSeasonData, g workGroup) (int, error) {
 	seasons := listLocalRegularSeasonNumbers(g)
-	if client == nil || strings.TrimSpace(tmdbID) == "" || len(seasons) == 0 {
+	if data.client == nil || len(seasons) == 0 {
 		return 0, fmt.Errorf("无本地正片季")
 	}
-	rawSeasons, err := client.FetchTVSeasons(ctx, tmdbID)
+	rawSeasons, err := data.seasonSummaries(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -413,7 +414,7 @@ func tmdbEpisodeCountForLocalSeasons(ctx context.Context, client *tmdb.Client, g
 	total := 0
 	for _, sn := range seasons {
 		n := 0
-		if detail, derr := fetchSeasonDetail(ctx, client, tmdbID, sn); derr == nil {
+		if detail, derr := data.seasonDetail(ctx, sn); derr == nil {
 			n = effectiveSeasonEpisodeCount(detail, fallback[sn])
 		} else {
 			n = fallback[sn]
@@ -477,48 +478,6 @@ func finaleEpisodeNumber(detail *tmdbSeasonDetail) int {
 		}
 	}
 	return best
-}
-
-func (s *Service) writeSeasonPosters(ctx context.Context, client *tmdb.Client, g workGroup, tmdbID string, overwrite bool, seasonDirs []seasonDir) error {
-	showDir := g.absDir
-	seasons := seasonNumbersFromDirs(seasonDirs)
-	if len(seasons) == 0 {
-		return nil
-	}
-	rawSeasons, err := client.FetchTVSeasons(ctx, tmdbID)
-	if err != nil {
-		return err
-	}
-	byNum := map[int]string{}
-	for _, raw := range rawSeasons {
-		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			continue
-		}
-		num := asInt(m["season_number"])
-		if num == nil {
-			continue
-		}
-		poster := strings.TrimSpace(anyString(m["poster_path"]))
-		if poster == "" {
-			continue
-		}
-		byNum[*num] = poster
-	}
-	for _, season := range seasons {
-		posterPath := byNum[season]
-		if posterPath == "" {
-			continue
-		}
-		out := seasonPosterPath(showDir, season)
-		if !overwrite && fileExists(out) {
-			continue
-		}
-		if _, err := s.writeOptionalArtwork(ctx, client, posterPath, out, fmt.Sprintf("第 %d 季海报", season)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func asInt(v any) *int {

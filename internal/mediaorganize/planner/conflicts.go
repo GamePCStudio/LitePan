@@ -48,9 +48,12 @@ func (p *Planner) detectSameWorkDirConflicts() {
 				if fa.SourceParentID != losingDirID {
 					continue
 				}
-				fa.TargetParentID = winningDirID
-				if !contains(fa.DependsOn, winning.ID) {
-					fa.DependsOn = append(fa.DependsOn, winning.ID)
+				// 合并作品时保留原目标中的季目录层级。
+				if !p.reparentMergedTargetRef(fa.TargetParentID, losingDirID, winningDirID, winning.ID) {
+					fa.TargetParentID = winningDirID
+					if !contains(fa.DependsOn, winning.ID) {
+						fa.DependsOn = append(fa.DependsOn, winning.ID)
+					}
 				}
 				fa.Reason += fmt.Sprintf("（从「%s」合并到「%s」）", losing.SourceName, winning.TargetName)
 			}
@@ -124,6 +127,41 @@ func (p *Planner) detectSameWorkDirConflicts() {
 	}
 }
 
+// reparentMergedTargetRef 保留子目录层级，将引用链改挂到胜出作品目录。
+func (p *Planner) reparentMergedTargetRef(targetRef, losingDirID, winningDirID, winningActionID string) bool {
+	if !strings.HasPrefix(targetRef, "ref:") {
+		return false
+	}
+	actionID := strings.TrimPrefix(targetRef, "ref:")
+	for depth := 0; actionID != "" && depth <= 50; depth++ {
+		var target *moplan.PlanAction
+		for i := range p.actions {
+			if p.actions[i].ID == actionID {
+				target = &p.actions[i]
+				break
+			}
+		}
+		if target == nil || (target.Kind != moplan.ActionKindEnsureDir && target.Kind != moplan.ActionKindMoveAndRenameDir) {
+			return false
+		}
+		switch target.TargetParentID {
+		case losingDirID:
+			target.TargetParentID = winningDirID
+			if !contains(target.DependsOn, winningActionID) {
+				target.DependsOn = append(target.DependsOn, winningActionID)
+			}
+			return true
+		case winningDirID:
+			return true
+		}
+		if !strings.HasPrefix(target.TargetParentID, "ref:") {
+			return false
+		}
+		actionID = strings.TrimPrefix(target.TargetParentID, "ref:")
+	}
+	return false
+}
+
 // sortMergeCandidates 依次按目标名、文件数、名称和 ID 选出稳定的合并胜出者。
 func (p *Planner) sortMergeCandidates(conflicts []*moplan.PlanAction, sourceDirID func(*moplan.PlanAction) string) {
 	fileCount := func(dirID string) int {
@@ -176,39 +214,19 @@ func (p *Planner) detectTargetNameConflicts() {
 		targetsByDir[targetParentID] = append(targetsByDir[targetParentID], action)
 	}
 	for parentID, actions := range targetsByDir {
-		items, err := p.files.List(p.ctx, p.accountID, parentID, false)
+		items, err := p.listDir(parentID)
 		if err != nil {
 			p.log(fmt.Sprintf("[计划] 目标目录同名预检失败: %s - %v（执行时将再次检查）", parentID, err))
 			continue
 		}
-		nameIndex := map[string]string{}
-		for _, item := range items {
-			nameIndex[item.Name] = item.ID
-		}
-		claimed := map[string]*moplan.PlanAction{}
-		for _, action := range actions {
-			if action.Status == "done" || action.Status == "skipped" || action.Status == "failed" {
+		for _, conflict := range moplan.TargetNameConflicts(items, actions, p.overwriteExisting) {
+			action := conflict.Action
+			if conflict.SkipReason == "" {
 				continue
 			}
-			if prev := claimed[action.TargetName]; prev != nil {
-				action.Status = "skipped"
-				action.Error = fmt.Sprintf("另一项也将生成同名「%s」", action.TargetName)
-				p.addTargetConflictSkip(action, action.Error)
-				continue
-			}
-			existingID := nameIndex[action.TargetName]
-			if existingID != "" && existingID != action.SourceID {
-				if p.overwriteExisting {
-					action.Metadata = ensurePlanMeta(action.Metadata)
-					action.Metadata["_overwrite_target_id"] = existingID
-				} else {
-					action.Status = "skipped"
-					action.Error = "目标已存在同名（未开启覆盖）"
-					p.addTargetConflictSkip(action, action.Error)
-					continue
-				}
-			}
-			claimed[action.TargetName] = action
+			action.Status = "skipped"
+			action.Error = conflict.SkipReason
+			p.addTargetConflictSkip(action, action.Error)
 		}
 	}
 }
@@ -246,7 +264,7 @@ func (p *Planner) resolveExistingTargetParent(parentRef string) (string, bool) {
 }
 
 func (p *Planner) findExistingChild(parentID, name string, dirOnly bool) (string, error) {
-	items, err := p.files.List(p.ctx, p.accountID, parentID, false)
+	items, err := p.listDir(parentID)
 	if err != nil {
 		return "", err
 	}

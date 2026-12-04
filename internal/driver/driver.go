@@ -37,6 +37,7 @@ type Config struct {
 	ProvideHashes          []string      // 跨盘秒传：源盘可提供的指纹类型（sha1/md5）
 	RapidUploadHashes      []string      // 跨盘秒传：目标盘支持的指纹秒传类型
 	UploadConflictPolicies []string      // 跨盘秒传/上传：前端可选冲突策略
+	UploadUseHTTP2         bool          // 大文件上传默认 HTTP/1.1；驱动实测需要 HTTP/2 时显式声明
 	// QRDevices 是扫码登录时可选设备来源；空表示扫码界面不提供切换。
 	QRDevices []FieldOption
 	// QRDeviceField 是 Addition 中保存设备来源的 JSON 字段名，与 QRDevices 配套。
@@ -66,18 +67,19 @@ type FullListEntry struct {
 	ParentID string // 父目录 ID（pid）
 	Name     string // 文件名
 	Size     int64  // 字节大小
-	Sha1     string // 文件 SHA-1（可能为空）
-	PickCode string // 115 提取码（可能为空）
-	MTime    int64  // 修改/上传时间（Unix 秒，可能为 0）
+}
+
+type FullListResult struct {
+	Entries          []FullListEntry
+	IncompleteReason string
 }
 
 // FullListLister 可选：一次拉取 rootID 下全部文件（含所有子孙目录）。
 // STRM 增强扫描用它替代逐目录递归，减少接口请求量。
 type FullListLister interface {
-	ListAllFiles(ctx context.Context, rootID string) ([]FullListEntry, error)
-	// ResolveDirPath 返回目录的完整远端路径（以 / 分隔、不含末尾斜杠，根为 ""）。
-	// 清单条目只带 pid，需要它把 pid 翻译成路径；实现方应尽量使用自己的内存缓存。
-	ResolveDirPath(ctx context.Context, dirID string) (string, error)
+	ListAllFiles(ctx context.Context, rootID string) (FullListResult, error)
+	// ResolveDirPath 返回目录相对于挂载根的路径和祖先 ID。
+	ResolveDirPath(ctx context.Context, dirID string) (domain.RemoteDirPath, error)
 }
 
 // AccountProfileProvider 可选：返回账号昵称、会员与容量资料。

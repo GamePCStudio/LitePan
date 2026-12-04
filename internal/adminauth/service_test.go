@@ -2,6 +2,8 @@ package adminauth
 
 import (
 	"context"
+	"encoding/base32"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -109,7 +111,10 @@ func TestAdminRequestsReuseConfigSnapshot(t *testing.T) {
 func TestDefaultAdminPasswordIsInitializedAsHashAndMustChange(t *testing.T) {
 	svc, configs, ctx := newBareTestAuth(t)
 
-	username, storedPassword := svc.adminCredentials(ctx)
+	username, storedPassword, err := svc.adminCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if username != defaultAdminUsername {
 		t.Fatalf("username = %q, want %q", username, defaultAdminUsername)
 	}
@@ -127,12 +132,56 @@ func TestDefaultAdminPasswordIsInitializedAsHashAndMustChange(t *testing.T) {
 		t.Fatalf("persisted password = %q, ok=%v, want stored hash %q", persisted, ok, storedPassword)
 	}
 
-	state := svc.credentialState(ctx)
+	state, err := svc.credentialState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !state.MustChangePassword {
 		t.Fatal("default admin should still require password change")
 	}
 	if state.PasswordChangeReason != "default_credentials" {
 		t.Fatalf("reason = %q, want default_credentials", state.PasswordChangeReason)
+	}
+}
+
+type unavailableConfigRepo struct {
+	domain.ConfigRepository
+	readErr, writeErr error
+	writes            int
+}
+
+func (r *unavailableConfigRepo) All(context.Context) (map[string]string, error) {
+	return map[string]string{}, r.readErr
+}
+
+func (r *unavailableConfigRepo) Set(context.Context, string, string) error {
+	r.writes++
+	return r.writeErr
+}
+
+func TestCredentialStorageFailureStopsLogin(t *testing.T) {
+	failure := errors.New("配置库不可用")
+	for _, tc := range []struct {
+		name       string
+		repo       *unavailableConfigRepo
+		wantWrites int
+	}{
+		{"读取失败", &unavailableConfigRepo{readErr: failure}, 0},
+		{"首次初始化写入失败", &unavailableConfigRepo{writeErr: failure}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := New(tc.repo, []byte("test-secret-key-min-16b"), nil)
+			r := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+			w := httptest.NewRecorder()
+			result, err := svc.Login(t.Context(), r, w, defaultAdminUsername, defaultAdminPassword, false, "", "")
+			ae, ok := domain.AsAppError(err)
+			if result != nil || !ok || ae.Code != domain.CodeInternal || !errors.Is(err, failure) {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if got := tc.repo.writes; got != tc.wantWrites || len(w.Result().Cookies()) != 0 {
+				t.Fatalf("writes=%d，want=%d，不能签发会话", got, tc.wantWrites)
+			}
+		})
 	}
 }
 
@@ -147,6 +196,118 @@ func TestPublicIndexIsDisabledByDefault(t *testing.T) {
 	if !svc.publicIndexEnabled(ctx) {
 		t.Fatal("saved public index setting should override the default")
 	}
+}
+
+func TestTwoFactorLoginDoesNotCreateSessionBeforeCodeVerification(t *testing.T) {
+	svc, _, ctx := newTestAuth(t)
+	setup, err := svc.BeginTwoFactorSetup(ctx, TwoFactorSetupRequest{Password: "changed-secret"})
+	if err != nil {
+		t.Fatalf("begin setup: %v", err)
+	}
+	code := totpCodeForTest(t, setup.Secret, time.Now())
+	recovery, err := svc.ConfirmTwoFactorSetup(ctx, TwoFactorConfirmRequest{SetupToken: setup.SetupToken, Code: code})
+	if err != nil {
+		t.Fatalf("confirm setup: %v", err)
+	}
+	if len(recovery.RecoveryCodes) != 10 {
+		t.Fatalf("recovery codes = %d, want 10", len(recovery.RecoveryCodes))
+	}
+
+	firstRec := httptest.NewRecorder()
+	firstReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	first, err := svc.Login(ctx, firstReq, firstRec, "admin", "changed-secret", true, "", "")
+	if err != nil {
+		t.Fatalf("first factor login: %v", err)
+	}
+	if !first.TwoFactorRequired || first.Challenge == "" {
+		t.Fatalf("expected two-factor challenge, got %+v", first)
+	}
+	if len(firstRec.Result().Cookies()) != 0 {
+		t.Fatal("password-only step must not create an admin session")
+	}
+
+	secondRec := httptest.NewRecorder()
+	secondReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	second, err := svc.Login(ctx, secondReq, secondRec, "", "", false, totpCodeForTest(t, setup.Secret, time.Now()), first.Challenge)
+	if err != nil {
+		t.Fatalf("second factor login: %v", err)
+	}
+	if !second.IsAdmin || len(secondRec.Result().Cookies()) != 1 {
+		t.Fatalf("verified login did not create session: result=%+v cookies=%d", second, len(secondRec.Result().Cookies()))
+	}
+}
+
+func TestTwoFactorRecoveryCodeCanOnlyBeUsedOnce(t *testing.T) {
+	svc, _, ctx := newTestAuth(t)
+	setup, err := svc.BeginTwoFactorSetup(ctx, TwoFactorSetupRequest{Password: "changed-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := svc.ConfirmTwoFactorSetup(ctx, TwoFactorConfirmRequest{
+		SetupToken: setup.SetupToken,
+		Code:       totpCodeForTest(t, setup.Secret, time.Now()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := recovery.RecoveryCodes[0]
+	if err := svc.verifyTwoFactorCode(ctx, code); err != nil {
+		t.Fatalf("first recovery code use: %v", err)
+	}
+	err = svc.verifyTwoFactorCode(ctx, code)
+	if err == nil {
+		t.Fatal("consumed recovery code was accepted again")
+	}
+	// 用错码必须是 VALIDATION(400)：401 + ADMIN_AUTH_REQUIRED 会让前端当成登录态失效直接跳登录页
+	if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+		t.Fatalf("reused recovery code error = %v, want %v", err, domain.CodeValidation)
+	}
+}
+
+func TestTwoFactorWrongPasswordIsValidationError(t *testing.T) {
+	svc, _, ctx := newTestAuth(t)
+	if _, err := svc.BeginTwoFactorSetup(ctx, TwoFactorSetupRequest{Password: "changed-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	err := svc.DisableTwoFactor(ctx, TwoFactorVerifyRequest{Password: "wrong-password", Code: "123456"})
+	if err == nil {
+		t.Fatal("wrong password was accepted")
+	}
+	if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+		t.Fatalf("wrong password error = %v, want %v", err, domain.CodeValidation)
+	}
+}
+
+func TestTOTPMatchesRFC6238SHA1Vector(t *testing.T) {
+	secret := []byte("12345678901234567890")
+	if got := totpCode(secret, 59/30); got != "287082" {
+		t.Fatalf("TOTP code = %q, want 287082", got)
+	}
+}
+
+func TestTwoFactorAttemptLimit(t *testing.T) {
+	svc, _, _ := newTestAuth(t)
+	for i := 0; i < 8; i++ {
+		if !svc.allowTwoFactorAttempt("admin|127.0.0.1") {
+			t.Fatalf("attempt %d was blocked too early", i+1)
+		}
+	}
+	if svc.allowTwoFactorAttempt("admin|127.0.0.1") {
+		t.Fatal("ninth attempt should be rate limited")
+	}
+	svc.clearTwoFactorAttempts("admin|127.0.0.1")
+	if !svc.allowTwoFactorAttempt("admin|127.0.0.1") {
+		t.Fatal("successful verification should clear the attempt window")
+	}
+}
+
+func totpCodeForTest(t *testing.T, secret string, now time.Time) string {
+	t.Helper()
+	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return totpCode(decoded, now.Unix()/30)
 }
 
 func TestReadSessionExpiresAfterTimeout(t *testing.T) {

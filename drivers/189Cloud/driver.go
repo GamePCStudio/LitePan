@@ -21,17 +21,18 @@ type Driver struct {
 	intervalGate driver.RequestIntervalGate
 	persist      driver.AuthPersistFunc
 
-	mu            sync.Mutex
-	accessToken   string
-	refreshToken  string
-	sessionKey    string
-	sessionSecret string
-	familyKey     string
-	familySecret  string
-	familyID      string
-	loginName     string
-	itemCache     map[string]domain.FileItem
-	itemOrder     []string
+	mu             sync.Mutex
+	accessToken    string
+	refreshToken   string
+	pendingSession *domain.AuthCredentials
+	sessionKey     string
+	sessionSecret  string
+	familyKey      string
+	familySecret   string
+	familyID       string
+	loginName      string
+	itemCache      map[string]domain.FileItem
+	itemOrder      []string
 
 	transferMD5Mu    sync.Mutex
 	transferMD5Cache map[string]string
@@ -81,7 +82,7 @@ func (d *Driver) Init(ctx context.Context) error {
 		d.client = httpx.NewClient(httpx.ClientOptions{Timeout: 30 * time.Second})
 	}
 	if d.uploadClient == nil {
-		d.uploadClient = httpx.NewStreamingClient(d.client, 60*time.Second)
+		d.uploadClient = httpx.NewUploadClient(d.client, 60*time.Second, config.UploadUseHTTP2)
 	}
 	d.mu.Lock()
 	if d.accessToken == "" {
@@ -188,6 +189,9 @@ func (d *Driver) ListFiles(ctx context.Context, parentID string) ([]domain.FileI
 		for _, f := range resp.FileListAO.FolderList {
 			f.isDir = true
 			item := f.toFileItem()
+			if !d.isFamily() && item.ID == "0" {
+				item.ID = syncRootID
+			}
 			out = append(out, item)
 			count++
 		}
@@ -207,6 +211,9 @@ func (d *Driver) ListFiles(ctx context.Context, parentID string) ([]domain.FileI
 
 func (d *Driver) GetFileInfo(ctx context.Context, fileID string) (*domain.FileItem, error) {
 	id := strings.TrimSpace(fileID)
+	if !d.isFamily() && id == syncRootID {
+		return &domain.FileItem{ID: syncRootID, Name: "同步盘", IsDir: true, IDKind: domain.IDStable}, nil
+	}
 	if id == "" || id == "/" || id == d.rootID() || (d.isFamily() && id == "-11") {
 		return &domain.FileItem{
 			ID:     d.rootID(),
